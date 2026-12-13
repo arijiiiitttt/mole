@@ -79,14 +79,29 @@ def _py(f: SourceFile) -> bool:
     except (SyntaxError, ValueError, RecursionError):
         return False
     f.doc = _first(ast.get_docstring(tree))
-    for node in ast.walk(tree):
+
+    def specs(node) -> List[str]:
         if isinstance(node, ast.Import):
-            f.imports += [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            prefix = "." * (node.level or 0)
-            mod = node.module or ""
-            for a in node.names:
-                f.imports.append(prefix + mod if a.name == "*" else prefix + (f"{mod}.{a.name}" if mod else a.name))
+            return [a.name for a in node.names]
+        prefix, mod = "." * (node.level or 0), node.module or ""
+        return [prefix + mod if a.name == "*" else prefix + (f"{mod}.{a.name}" if mod else a.name) for a in node.names]
+
+    def is_tc(test) -> bool:
+        return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or \
+            (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+
+    type_nodes = set()          # imports that do not run at import time: TYPE_CHECKING blocks and function bodies
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.If) and is_tc(node.test)) or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in node.body:
+                type_nodes.update(id(n) for n in ast.walk(sub))
+    runtime, typed = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            sp = specs(node)
+            f.imports += sp
+            (typed if id(node) in type_nodes else runtime).update(sp)
+    f.typeonly = typed - runtime
     f.imports += _PY_DYN.findall(f.text)                  # importlib.import_module("pkg.mod")
 
     def visit(body, parent=""):
@@ -399,6 +414,11 @@ def _rx(f: SourceFile) -> None:
 
     for rx in c.imports:
         f.imports += [m if isinstance(m, str) else m[0] for m in rx.findall(f.text)]
+    if lang in ("javascript", "typescript"):
+        from collections import Counter
+        total = Counter(f.imports)
+        typec = Counter(re.findall(r"""(?:import|export)\s+type\s[^'";]*?from\s*['"]([^'"]+)['"]""", f.text))
+        f.typeonly = {s for s, n in typec.items() if n >= total.get(s, 0)}
     if lang == "go":
         for blk in re.findall(r"import\s*\(([^)]*)\)", f.text):
             f.imports += re.findall(r'"([^"]+)"', blk)
@@ -445,7 +465,7 @@ def _work(item):
     f = SourceFile(path=path, lang=lang, text=text, lines=text.count("\n") + 1)
     analyze(f)
     return (path, f.doc, f.imports, sorted(f.system), f.entry,
-            [(s.name, s.kind, s.line, s.sig, s.doc, s.parent, s.end) for s in f.symbols])
+            [(s.name, s.kind, s.line, s.sig, s.doc, s.parent, s.end) for s in f.symbols], sorted(f.typeonly))
 
 
 def analyze_many(files: List[SourceFile], jobs: int = 0) -> None:
@@ -457,10 +477,10 @@ def analyze_many(files: List[SourceFile], jobs: int = 0) -> None:
             methods = multiprocessing.get_all_start_methods()
             ctx = multiprocessing.get_context("forkserver" if "forkserver" in methods else "spawn")
             with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx) as ex:
-                for path, doc, imps, system, entry, rows in ex.map(
+                for path, doc, imps, system, entry, rows, tonly in ex.map(
                         _work, [(f.path, f.lang, f.text) for f in files], chunksize=32):
                     f = by[path]
-                    f.doc, f.imports, f.system, f.entry = doc, imps, set(system), entry
+                    f.doc, f.imports, f.system, f.entry, f.typeonly = doc, imps, set(system), entry, set(tonly)
                     f.symbols = [Symbol(*r) for r in rows]
             return
         except Exception:                      # restricted environments: fall back to serial

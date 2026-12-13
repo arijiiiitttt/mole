@@ -13,6 +13,7 @@ from typing import List, Optional
 from . import __version__
 from .core import Project, build_project, file_role, part_file_order, reading_order
 from . import analysis as an
+from . import diagnostics as dg
 from .explorer import render_explorer
 from .fix import fix_report
 from .promote import promote
@@ -492,7 +493,181 @@ def cmd_tui(args) -> None:
     proj = load(args)
     nerd = args.nerd_font or os.environ.get("MOLE_NERD_FONT") == "1"
     tui_mod.run(proj, build_kwargs(args), watch=not args.no_watch, interval=args.interval, start_view=args.view,
-                since=args.since, nerd=nerd, loaded_in=time.time() - t0)
+                since=args.since, nerd=nerd, loaded_in=time.time() - t0, theme=args.theme, session=not args.no_session)
+
+
+# ───────────── doctor ─────────────
+
+def cmd_doctor(args) -> None:
+    import platform
+    import shutil
+    rows = []
+
+    def add(level: str, text: str, fix: str = "") -> None:
+        rows.append((level, text, fix))
+
+    v = sys.version_info
+    add("ok" if v >= (3, 9) else "bad", f"Python {platform.python_version()}  ({sys.executable})",
+        "" if v >= (3, 9) else "Install Python 3.9 or newer.")
+    add("ok", f"mole {__version__}  ({Path(__file__).resolve().parent})")
+
+    me = shutil.which("mole")
+    launched = Path(sys.argv[0]).resolve() if sys.argv and Path(sys.argv[0]).name.startswith("mole") else None
+    if me:
+        add("ok", f"`mole` is on your PATH: {me}")
+        if launched and Path(me).resolve() != launched and launched.suffix != ".pyz":
+            add("warn", f"a different `mole` comes first on PATH ({me}) than the one running now ({launched})",
+                "Remove the old one, or run ./install.sh again and open a new terminal.")
+    else:
+        where = launched.parent if launched else Path.home() / ".local" / "bin"
+        fix = (f'Open a NEW terminal. If it still fails, run:  export PATH="{where}:$PATH"' if os.name != "nt"
+               else "Close this window and open a NEW terminal (PATH changes only apply to new windows).")
+        add("warn", "`mole` is not on PATH in THIS terminal", fix)
+
+    try:
+        import curses  # noqa: F401
+        add("ok", "curses is available (mole tui will work)")
+    except ImportError:
+        add("bad", "the `curses` module is missing (mole tui cannot start; everything else still works)",
+            "Windows: pip install windows-curses     Linux: use a Python built with ncurses (python3-dev / libncursesw)")
+
+    enc = (sys.stdout.encoding or "").lower()
+    add("ok" if "utf" in enc else "warn", f"terminal encoding: {enc or 'unknown'}",
+        "" if "utf" in enc else "Use a UTF-8 locale, e.g.  export LANG=en_US.UTF-8   (box characters need it)")
+    term, colorterm = os.environ.get("TERM", ""), os.environ.get("COLORTERM", "")
+    if os.name != "nt":
+        if not term or term == "dumb":
+            add("warn", f"TERM is '{term or 'unset'}': the UI needs a real terminal", "Run mole inside a normal terminal window.")
+        elif "256" in term or colorterm:
+            add("ok", f"colours: TERM={term}" + (f" COLORTERM={colorterm}" if colorterm else ""))
+        else:
+            add("warn", f"limited colours: TERM={term}", "export TERM=xterm-256color   (tokyonight palette needs 256 colours)")
+    size = shutil.get_terminal_size((80, 24))
+    add("ok" if size.columns >= 60 and size.lines >= 12 else "warn", f"terminal size: {size.columns}x{size.lines}",
+        "" if size.columns >= 60 and size.lines >= 12 else "Enlarge the window (minimum 60x12; 120x36 is comfortable).")
+
+    for tool, why in (("git", "blame / hotspots / review / git signs"), ("rg", "faster config search"),
+                      ("ruff", "lint hints in `mole fix`"), ("ctags", "symbols for 130+ languages")):
+        add("ok" if shutil.which(tool) else "info", f"{tool}: {'found' if shutil.which(tool) else 'not installed (optional)'} — {why}")
+
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mole"
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        add("ok", f"cache directory is writable: {cache}")
+    except OSError as e:
+        add("warn", f"cannot write the cache directory {cache} ({e.__class__.__name__})", "mole still works, just slower on repeat runs.")
+
+    root = Path(getattr(args, "path", None) or args.root).resolve()
+    try:
+        from .scanner import snapshot
+        n = len(snapshot(root))
+        add("ok" if n else "warn", f"{n} source file(s) detected in {root}",
+            "" if n else "Run mole inside a project folder (or use  mole -C /path/to/project ...).")
+    except OSError:
+        add("warn", f"cannot read {root}")
+
+    icon = {"ok": c(CYAN, "✓"), "warn": c(BROWN + BOLD, "!"), "bad": c(BROWN + BOLD, "✗"), "info": c(DIM, "·")}
+    print(c(BOLD, "mole doctor\n"))
+    for level, text, fix in rows:
+        print(f"  {icon[level]} {text}")
+        if fix:
+            print(c(DIM, f"      → {fix}"))
+    bad = sum(1 for r in rows if r[0] == "bad")
+    warn = sum(1 for r in rows if r[0] == "warn")
+    print(f"\n  {'all good' if not bad and not warn else f'{bad} problem(s), {warn} warning(s)'}"
+          + c(DIM, "   (if something is still wrong, send this output)"))
+    if bad:
+        sys.exit(1)
+
+
+# ───────────── diagnostics / gaps / calls ─────────────
+
+SEV_STYLE = {"error": BROWN + BOLD, "warn": BROWN, "info": CYAN, "hint": DIM}
+
+
+def cmd_diagnostics(args) -> None:
+    proj = load(args)
+    srcs = [x for x in (args.source or "").split(",") if x] or None
+    diags = dg.compute(proj, srcs)
+    floor = dg.SEV_ORDER[args.min_severity]
+    diags = [d for d in diags if dg.SEV_ORDER[d.sev] <= floor and (not args.path or args.path in d.path)]
+    if not diags:
+        print("mole: no diagnostics at this level. The structure looks healthy.")
+        return
+    cnt = dg.counts(diags)
+    print(c(BOLD, "Diagnostics") + c(DIM, "  " + "  ".join(f"{k} {v}" for k, v in cnt.items() if v)))
+    shown = 0
+    for path, items in sorted(dg.by_path(diags).items(), key=lambda kv: (dg.SEV_ORDER[kv[1][0].sev], kv[0])):
+        print("\n" + c(BOLD, path))
+        for d in items:
+            print(f"  {d.line:>5}  {c(SEV_STYLE[d.sev], dg.SEV_ICON[d.sev])} {c(DIM, d.source + ':'):<12} {d.msg}")
+            shown += 1
+            if shown >= args.limit:
+                print(c(DIM, f"\n  … stopped at {args.limit} (use --limit)"))
+                return
+
+
+def cmd_todo(args) -> None:
+    args.source, args.min_severity, args.path = "todo", "hint", None
+    cmd_diagnostics(args)
+
+
+def cmd_gaps(args) -> None:
+    proj = load(args)
+    rows = [d for d in dg.compute(proj, ["untested"])]
+    if not an.runnable(proj.files):
+        sys.exit("mole: no test files detected in this project, so every file is untested.")
+    if not rows:
+        print("mole: every important file is reached by at least one test.")
+        return
+    churn = {}
+    from . import tools
+    if tools.in_git(proj.root):
+        churn = tools.git_churn(proj.root, args.since)
+    n = len(proj.files)
+    ranked = sorted(rows, key=lambda d: -(proj.files[d.path].rank * n) * (1 + 0.15 * churn.get(d.path, (0, 0))[0]))
+    print(c(BOLD, "Test gaps: important code that no test reaches") + c(DIM, "  (≤3 hops from any test file)\n"))
+    print(c(DIM, f"  {'IMPORTANCE':>10} {'LINES':>6} {'COMMITS':>7}  FILE"))
+    for d in ranked[:args.limit]:
+        f = proj.files[d.path]
+        print(f"  {'×%.1f' % (f.rank * n):>10} {f.lines:>6} {churn.get(d.path, (0, 0))[0]:>7}  {d.path}  {c(DIM, proj.part_of[d.path])}")
+
+
+def cmd_calls(args) -> None:
+    proj = load(args)
+    defs = an.find_symbol(proj, args.symbol, args.file or "")
+    if not defs:
+        sys.exit(f"mole: no function/class named '{args.symbol}'. Try: mole find {args.symbol}")
+    path, sym = defs[0]
+    if len(defs) > 1:
+        print(c(DIM, f"  {len(defs)} definitions; showing {path}:{sym.line}  (use --file to choose)"))
+    print(c(BOLD, f"{sym.name}") + c(DIM, f"  {sym.kind}  {path}:{sym.line}"))
+
+    def walk_up(name: str, depth: int, seen: set, prefix: str, tsym=None, tpath: str = "") -> None:
+        items = an.callers(proj, name, tsym, tpath)[:args.breadth]
+        for i, (p, enc, ln) in enumerate(items):
+            last = i == len(items) - 1
+            label = f"{enc.name}" if enc else "(module level)"
+            print(f"{prefix}{'└─' if last else '├─'} {label}  {c(DIM, f'{p}:{ln}')}")
+            if enc and depth > 1 and (p, enc.line) not in seen:
+                seen.add((p, enc.line))
+                walk_up(enc.name, depth - 1, seen, prefix + ("   " if last else "│  "), enc, p)
+
+    def walk_down(p: str, s, depth: int, seen: set, prefix: str) -> None:
+        items = an.callees(proj, p, s)[:args.breadth]
+        for i, (cp, cs) in enumerate(items):
+            last = i == len(items) - 1
+            print(f"{prefix}{'└─' if last else '├─'} {cs.name}  {c(DIM, f'{cp}:{cs.line}')}")
+            if depth > 1 and (cp, cs.line) not in seen:
+                seen.add((cp, cs.line))
+                walk_down(cp, cs, depth - 1, seen, prefix + ("   " if last else "│  "))
+
+    if not args.down:
+        print(c(CYAN, "\n← called by"))
+        walk_up(sym.name, args.depth, {(path, sym.line)}, "  ", sym, path)
+    if not args.up:
+        print(c(CYAN, "\n→ calls"))
+        walk_down(path, sym, args.depth, {(path, sym.line)}, "  ")
 
 
 # ───────────── argparse ─────────────
@@ -550,7 +725,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--interval", type=float, default=1.0)
     sp.add_argument("--view", choices=["dash", "parts", "hot", "arch", "changes"], default="dash")
     sp.add_argument("--nerd-font", action="store_true", help="use Nerd Font icons (or set MOLE_NERD_FONT=1)")
+    sp.add_argument("--theme", help="colorscheme for this run: tokyonight, tokyonight-storm, tokyonight-day, catppuccin, gruvbox, nord, dracula, rose-pine")
+    sp.add_argument("--no-session", action="store_true", help="don't restore / save open buffers")
     sp.add_argument("--since", default="12 months ago", help="history window for the Hotspots view")
+    sp = add("diagnostics", cmd_diagnostics, "structural diagnostics: cycles, broken imports, long/complex functions, dead code, TODOs, untested files", True)
+    sp.add_argument("--min-severity", choices=["error", "warn", "info", "hint"], default="info")
+    sp.add_argument("--source", help="comma list: " + ",".join(dg.SOURCES))
+    sp.add_argument("--path", help="only files containing this text")
+    sp.add_argument("--limit", type=int, default=200)
+    sp = add("todo", cmd_todo, "list TODO / FIXME / HACK / XXX / BUG / NOTE comments", True)
+    sp.add_argument("--limit", type=int, default=200)
+    sp = add("gaps", cmd_gaps, "important files that no test reaches, ranked by importance × churn", True)
+    sp.add_argument("--since", default="12 months ago")
+    sp.add_argument("--limit", type=int, default=25)
+    sp = add("calls", cmd_calls, "call hierarchy of a function/class: who calls it and what it calls")
+    sp.add_argument("symbol")
+    sp.add_argument("--file", help="disambiguate when several definitions share the name")
+    sp.add_argument("--depth", type=int, default=2)
+    sp.add_argument("--breadth", type=int, default=8)
+    sp.add_argument("--up", action="store_true", help="only callers")
+    sp.add_argument("--down", action="store_true", help="only callees")
+    add("doctor", cmd_doctor, "diagnose installation / terminal problems (PATH, curses, colours, UTF-8…)", True)
     sp = add("watch", cmd_watch, "watch the repo; on every change refresh the map and print what changed", True)
     sp.add_argument("--interval", type=float, default=1.0, help="seconds between checks (default 1)")
     sp.add_argument("--write", action="store_true", help="also rewrite .mole/ (cards, packs, explorer) on every change")

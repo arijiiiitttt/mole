@@ -18,17 +18,20 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import analysis as an
+from .. import diagnostics as dg
 from .. import tools
 from ..core import Project, file_role, part_file_order
+from .. import userconfig
 from ..diffmap import Event
 from ..render import build_pack
 from .buffer import Buffer
-from .canvas import Canvas, Line, seg_len
+from .canvas import Canvas, Line, cells, clip_cells, seg_len
 from .fuzzy import fuzzy
 from .highlight import highlight
 from .pages import PAGE_LABEL, PAGES, KIND_SHORT, Pages, fit, lfit, wrap
 from .picker import Item, Picker, grep_live
-from .theme import BG, BG_DARK, BG_FLOAT, BG_HL, BG_SEL, C, LOGO_GRADIENT, S
+from . import theme as T
+from .theme import C, LOGO_GRADIENT, S
 
 # ───────────────────────── keymap ─────────────────────────
 # (sequence, label, action).  ' ' is the <space> leader.  Single keys live in the handlers.
@@ -46,14 +49,19 @@ KEYS: List[Tuple[str, str, str]] = [
     (" bd", "Close buffer", "close_buf"), (" bo", "Close other buffers", "close_others"), (" bb", "Switch buffer", "buffers"),
     (" bn", "Next buffer", "next_tab"), (" bp", "Previous buffer", "prev_tab"),
     (" e", "Explorer", "toggle_tree"),
-    (" uw", "Toggle live watching", "toggle_watch"), (" ur", "Refresh map now", "refresh"),
+    (" uC", "Colorscheme", "themes"), (" uw", "Toggle live watching", "toggle_watch"), (" ur", "Refresh map now", "refresh"),
     (" un", "Dismiss notifications", "dismiss"), (" ul", "Toggle line numbers", "toggle_nu"),
     (" qq", "Quit", "quit"),
     ("gg", "Go to top", "top"), ("gd", "Go to definition", "goto_def"), ("gr", "References", "goto_refs"),
     ("zz", "Center cursor line", "center"), ("zt", "Cursor line to top", "zt"), ("zb", "Cursor line to bottom", "zb"),
     ("]]", "Next definition", "next_def"), ("[[", "Previous definition", "prev_def"),
+    ("]d", "Next diagnostic", "next_diag"), ("[d", "Previous diagnostic", "prev_diag"),
+    ("]c", "Next git hunk", "next_hunk"), ("[c", "Previous git hunk", "prev_hunk"),
+    (" xx", "Diagnostics (project)", "diagnostics"), (" xX", "Diagnostics (this file)", "diagnostics_file"),
+    (" xt", "Todo comments", "todos"), (" xc", "Dependency cycles", "diag_cycles"), (" xd", "Dead-code candidates", "diag_dead"),
+    (" xg", "Test gaps", "diag_gaps"), (" cl", "Line diagnostics", "line_diag"), (" cc", "Call hierarchy", "call_hierarchy"),
 ]
-GROUPS = {" f": "+find", " s": "+search", " c": "+code", " g": "+graph", " b": "+buffer", " u": "+ui", " q": "+quit",
+GROUPS = {" f": "+find", " s": "+search", " c": "+code", " g": "+graph", " b": "+buffer", " u": "+ui", " q": "+quit", " x": "+diagnostics",
           "g": "+goto", "z": "+view", "]": "+next", "[": "+prev"}
 PREFIXES = {s[:i] for s, _, _ in KEYS for i in range(1, len(s))}
 EX_HELP = [(":q", "quit"), (":e <file>", "open best fuzzy match"), (":<n>", "go to line n"), (":grep <text>", "live grep"),
@@ -63,16 +71,33 @@ EX_HELP = [(":q", "quit"), (":e <file>", "open best fuzzy match"), (":<n>", "go 
 MENU = [("f", "Find file", "<space><space>", "find_files"), ("g", "Grep text", "<space>/", "grep"),
         ("s", "Symbols", "<space>ss", "symbols"), ("p", "Parts", "<space>gp", "page_parts"),
         ("h", "Hotspots", "<space>gh", "page_hot"), ("a", "Architecture", "<space>ga", "page_arch"),
-        ("c", "Changes", "<space>gc", "page_changes"), ("e", "Explorer", "<space>e", "toggle_tree"),
+        ("c", "Changes", "<space>gc", "page_changes"), ("x", "Diagnostics", "<space>xx", "diagnostics"), ("e", "Explorer", "<space>e", "toggle_tree"),
         ("r", "Recent files", "<space>fr", "recent"), (":", "Command palette", "<space>:", "commands"),
         ("q", "Quit", "<space>qq", "quit")]
-MENU_ICON = {"f": "󰈞", "g": "󰺮", "s": "", "p": "", "h": "󰈸", "a": "󰙅", "c": "󰑓", "e": "󰙅", "r": "󰋚", ":": "", "q": "󰗼"}
+MENU_ICON = {"x": "", "f": "󰈞", "g": "󰺮", "s": "", "p": "", "h": "󰈸", "a": "󰙅", "c": "󰑓", "e": "󰙅", "r": "󰋚", ":": "", "q": "󰗼"}
 _FONT = {"M": ["#   #", "## ##", "# # #", "#   #", "#   #"], "O": [" ### ", "#   #", "#   #", "#   #", " ### "],
          "L": ["#    ", "#    ", "#    ", "#    ", "#####"], "E": ["#####", "#    ", "#### ", "#    ", "#####"]}
 LOGO = []
 for _r in range(5):
     _row = "  ".join("".join("██" if c == "#" else "  " for c in _FONT[ch][_r]) for ch in "MOLE")
     LOGO += [_row, _row]                      # 2x2 "pixels"
+THEME_SAMPLE = '''"""Colours preview: move with j/k, Enter to keep, Esc to cancel."""
+import os
+from dataclasses import dataclass
+
+MAX_RETRIES = 3          # TODO: make this configurable
+
+
+@dataclass
+class Session(Base):
+    name: str = "mole"
+
+    def fetch(self, key: str, default=None) -> int:
+        if key not in self.cache:       # cache miss → compute
+            return self.load(key) or 0x2A
+        return len(key) + 1.5e3
+'''
+DIAG_STYLE = {"error": "bad", "warn": "warn", "info": "blue", "hint": "dim"}
 PAGE_ICON = {"dash": "◈", "parts": "▦", "hot": "▲", "arch": "≡", "changes": "↻"}
 LEVEL_COLOR = {"info": C["blue"], "ok": C["green"], "warn": C["orange"], "error": C["red"]}
 
@@ -129,6 +154,12 @@ class App(Pages):
         self._cache: Dict[str, object] = {}
         self._hlc: Dict[str, Tuple[str, List[Line]]] = {}
         self._cursor_xy = (0, 0)
+        self.theme_dirty = False
+        saved = userconfig.load().get("theme")
+        if saved and saved != T.CURRENT:
+            T.apply(saved)
+        self._diag: Optional[Tuple[List, Dict]] = None
+        self._diag_busy = False
         self.list_h = 20
         self.detail_h = 20
 
@@ -277,6 +308,11 @@ class App(Pages):
         elif kind == "hot":
             rows, _ = self.hot()
             pk = Picker("files", "Hotspot Files", [Item(r[1], r[1], r[1], 0, "file") for r in rows], query=query)
+        elif kind == "themes":
+            names = list(T.PALETTES)
+            pk = Picker("themes", "Colorscheme", [Item(n + ("  (current)" if n == T.CURRENT else ""), n, "", 0, "theme", "", n) for n in names])
+            pk.original = T.CURRENT
+            pk.sel = max(0, names.index(T.CURRENT)) if T.CURRENT in names else 0
         elif kind == "commands":
             its = [Item(f"{lbl}", f"{lbl} {show_seq(seq)}", "", 0, "cmd", show_seq(seq), ("act", act)) for seq, lbl, act in KEYS]
             its += [Item(f"{cmd}", f"{cmd} {txt}", "", 0, "cmd", txt, ("ex", cmd.split()[0])) for cmd, txt in EX_HELP]
@@ -296,6 +332,9 @@ class App(Pages):
             self.page, self.tab = "parts", 0
             self.cur["parts"] = next((i for i, p in enumerate(self.proj.parts) if p.id == it.payload), 0)
             self.open_picker("files", part_id=it.payload)
+        elif it.kind == "theme":
+            self.set_theme(it.payload)
+            self.notify(f"Colorscheme: {it.payload}", "ok", "theme")
         elif it.kind == "cmd":
             kind, arg = it.payload
             self.run_action(arg) if kind == "act" else self.run_ex(arg.lstrip(":"))
@@ -305,6 +344,9 @@ class App(Pages):
     def preview(self, it: Item, w: int, h: int) -> List[Tuple[Line, bool]]:
         if it.kind == "part":
             return [(ln, False) for ln in self.card(self.proj.part_by_id(it.payload), w)][:h]
+        if it.kind == "theme":
+            sample = highlight(THEME_SAMPLE.splitlines(), "python", [])
+            return [([(f"{i + 1:>3} ", "lnr")] + sg, False) for i, sg in enumerate(sample)]
         if it.kind == "cmd":
             return [([(it.detail, "fdim")], False)]
         if it.path not in self.proj.files:
@@ -510,6 +552,157 @@ class App(Pages):
                 self.open_buffer(p, ln + 1, col, jump=False)
                 return
 
+    # ───────────────────────── themes / sessions ─────────────────────────
+    def set_theme(self, name: str, persist: bool = True) -> bool:
+        if not T.apply(name):
+            return False
+        self.theme_dirty = True
+        self.dirty = True
+        if persist:
+            cfg = userconfig.load()
+            cfg["theme"] = name
+            userconfig.save(cfg)
+        return True
+
+    def act_themes(self):
+        self.open_picker("themes")
+
+    def save_session(self) -> None:
+        data = {"buffers": [{"path": b.path, "line": b.line, "col": b.col} for b in self.bufs], "tab": self.tab,
+                "tree_open": self.tree_open, "outline_open": self.outline_open, "expanded": sorted(self.expanded)[:200],
+                "page": self.page, "recent": self.recent[:20]}
+        userconfig.save_session(self.proj.root, data)
+
+    def restore_session(self) -> int:
+        data = userconfig.load_session(self.proj.root)
+        n = 0
+        for b in data.get("buffers", []):
+            if b.get("path") in self.proj.files:
+                self.open_buffer(b["path"], b.get("line", 0) + 1, b.get("col", 0), jump=False)
+                n += 1
+        if n:
+            self.tab = max(0, min(int(data.get("tab", n)), len(self.bufs)))
+        self.tree_open = bool(data.get("tree_open")) and bool(n)
+        self.outline_open = bool(data.get("outline_open")) and bool(n)
+        self.expanded |= {p for p in data.get("expanded", []) if isinstance(p, str)}
+        self.tree_ver += 1
+        self.recent = [p for p in data.get("recent", []) if p in self.proj.files] or self.recent
+        if data.get("page") in PAGES:
+            self.page = data["page"]
+        self.focus = "main"
+        return n
+
+    # ───────────────────────── diagnostics ─────────────────────────
+    def diags(self) -> Tuple[List, Dict]:
+        """(all diagnostics, by path). Computed in a background thread; empty until ready."""
+        if self._diag is None and not self._diag_busy:
+            self._diag_busy = True
+            proj = self.proj
+
+            def work() -> None:
+                try:
+                    d = dg.compute(proj)
+                except Exception:
+                    d = []
+                with self.lock:
+                    if proj is self.proj:
+                        self._diag = (d, dg.by_path(d))
+                    self._diag_busy = False
+                    self.dirty = True
+            threading.Thread(target=work, daemon=True).start()
+        return self._diag or ([], {})
+
+    def diags_now(self) -> Tuple[List, Dict]:
+        if self._diag is None:
+            d = dg.compute(self.proj)
+            self._diag = (d, dg.by_path(d))
+        return self._diag
+
+    def diag_items(self, source: Optional[str] = None, path: Optional[str] = None) -> List[Item]:
+        d, _ = self.diags_now()
+        return [Item(f"{dg.SEV_ICON[x.sev]} {x.path}:{x.line}  {x.msg}", f"{x.path} {x.msg} {x.source}", x.path, x.line, "diag", x.msg, x.sev)
+                for x in d if (not source or x.source == source) and (not path or x.path == path)]
+
+    def _diag_picker(self, title: str, **kw) -> None:
+        items = self.diag_items(**kw)
+        if not items:
+            return self.notify("Nothing to report. The structure looks healthy here.", "ok", title)
+        self.open_picker("diag", items=items, title=f"{title} ({len(items)})")
+
+    def act_diagnostics(self): self._diag_picker("Diagnostics")
+    def act_diagnostics_file(self):
+        if not self.cb:
+            return self.notify("Open a file first", "warn")
+        self._diag_picker("File diagnostics", path=self.cb.path)
+    def act_todos(self): self._diag_picker("Todo comments", source="todo")
+    def act_diag_cycles(self): self._diag_picker("Dependency cycles", source="cycle")
+    def act_diag_dead(self): self._diag_picker("Dead-code candidates", source="dead")
+    def act_diag_gaps(self): self._diag_picker("Test gaps", source="untested")
+
+    def _jump_diag(self, d: int) -> None:
+        b = self.cb
+        if not b:
+            return
+        items = self.diags()[1].get(b.path, [])
+        lines = sorted({x.line for x in items})
+        if not lines:
+            return self.notify("No diagnostics in this file", "info", "diagnostics")
+        cur = b.line + 1
+        tgt = next((x for x in lines if x > cur), lines[0]) if d > 0 else next((x for x in reversed(lines) if x < cur), lines[-1])
+        self.push_jump()
+        b.goto(tgt - 1)
+        top = min(items, key=lambda x: (dg.SEV_ORDER[x.sev], x.line)) if False else next(x for x in items if x.line == tgt)
+        self.say(f"{dg.SEV_ICON[top.sev]} {top.source}: {top.msg}")
+
+    def act_next_diag(self): self._jump_diag(1)
+    def act_prev_diag(self): self._jump_diag(-1)
+
+    def act_line_diag(self):
+        b = self.cb
+        if not b:
+            return
+        here = [x for x in self.diags()[1].get(b.path, []) if x.line == b.line + 1]
+        if not here:
+            return self.notify("No diagnostics on this line", "info", "diagnostics")
+        sty = {"error": "fred", "warn": "forange", "info": "fblue", "hint": "fdim"}
+        L = [[(f"{dg.SEV_ICON[x.sev]} ", sty[x.sev]), (f"{x.source}: ", "fdim"), (x.msg, "float")] for x in here]
+        self.float = (f"Line {b.line + 1}", L, "cursor")
+
+    def _jump_hunk(self, d: int) -> None:
+        b = self.cb
+        if not b or not b.signs:
+            return self.notify("No git changes in this file", "info", "git")
+        starts = sorted(l for l in b.signs if (l - 1) not in b.signs)
+        cur = b.line + 1
+        tgt = next((x for x in starts if x > cur), starts[0]) if d > 0 else next((x for x in reversed(starts) if x < cur), starts[-1])
+        self.push_jump()
+        b.goto(tgt - 1)
+
+    def act_next_hunk(self): self._jump_hunk(1)
+    def act_prev_hunk(self): self._jump_hunk(-1)
+
+    def act_call_hierarchy(self):
+        b = self.cb
+        if not b:
+            return self.notify("Open a file first", "warn", "call hierarchy")
+        w, defs = self.rank_defs()
+        target = next(((p, s) for p, s in defs if s.kind in ("function", "method", "class", "struct", "macro")), None)
+        if target is None:
+            s = an.symbol_at(self.proj, b.path, b.line + 1)
+            target = (b.path, s) if s else None
+        if target is None:
+            return self.notify("Put the cursor on a function or class", "warn", "call hierarchy")
+        path, sym = target
+        items: List[Item] = []
+        for p, enc, ln in an.callers(self.proj, sym.name, sym, path):
+            items.append(Item(f"← {enc.name if enc else '(module)'}  {p}:{ln}", f"{p} {enc.name if enc else ''}", p, ln, "grep",
+                              "calls " + sym.name))
+        for cp, cs in an.callees(self.proj, path, sym):
+            items.append(Item(f"→ {cs.name}  {cp}:{cs.line}", f"{cp} {cs.name}", cp, cs.line, "sym", cs.sig))
+        if not items:
+            return self.notify(f"No callers or callees found for {sym.name}", "info", "call hierarchy")
+        self.open_picker("calls", items=items, title=f"Call hierarchy · {sym.name}  (← callers · → calls)")
+
     # ───────────────────────── ex commands ─────────────────────────
     def run_ex(self, text: str) -> None:
         text = text.strip()
@@ -547,6 +740,13 @@ class App(Pages):
                     self.notify(f"No file or symbol '{path}'", "error")
         elif cmd in ("parts", "hot", "arch", "changes", "dash"):
             self._page(cmd)
+        elif cmd in ("colorscheme", "colo", "theme"):
+            if arg and self.set_theme(arg):
+                self.notify(f"Colorscheme: {arg}", "ok", "theme")
+            elif arg:
+                self.notify(f"Unknown colorscheme '{arg}'. Options: " + ", ".join(T.PALETTES), "error", "colorscheme")
+            else:
+                self.open_picker("themes")
         elif cmd == "watch":
             self.watching = True
             if self.watcher:
@@ -684,6 +884,8 @@ class App(Pages):
         import curses
         pk = self.picker
         if k in (27, 3):
+            if pk.kind == "themes" and getattr(pk, "original", None):
+                self.set_theme(pk.original, persist=False)
             self.picker = None
         elif k in (10, 13, curses.KEY_ENTER):
             self.picker_accept()
@@ -707,6 +909,10 @@ class App(Pages):
         elif 32 <= k < 127:
             pk.query += chr(k)
             pk.refresh()
+        if self.picker is pk and pk.kind == "themes":
+            cur = pk.current()
+            if cur and cur.payload != T.CURRENT:
+                self.set_theme(cur.payload, persist=False)
 
     def page_key(self, k: int) -> None:
         import curses
@@ -935,6 +1141,7 @@ class App(Pages):
         if proj is not None:
             part_name = next((p.name for p in self.proj.parts if p.id == self.proj.parts[min(self.cur["parts"], len(self.proj.parts) - 1)].id), "")
             self.proj = proj
+            self._diag = None
             self._cache.clear()
             self._tree_cache = ()
             self.cur["parts"] = next((i for i, p in enumerate(proj.parts) if p.name == part_name), 0)
@@ -1068,6 +1275,16 @@ class App(Pages):
             cv.put(y, x, t, s)
             x += len(t) + 2
         right: List[Tuple[str, str]] = []
+        if self._diag is not None:
+            cn = dg.counts(self._diag[0])
+            if cn["error"]:
+                right.append((f"E{cn['error']}", "line_red"))
+            if cn["warn"]:
+                right.append((f"W{cn['warn']}", "line_orange"))
+            if cn["info"]:
+                right.append((f"I{cn['info']}", "line_blue"))
+        elif not self._diag_busy:
+            self.diags()                                    # start the background analysis
         if self.events:
             right.append((f"↻ {len(self.events)}", "line_orange"))
         cyc = len(self.arch()[1]) if "arch" in self._cache else 0
@@ -1122,7 +1339,7 @@ class App(Pages):
                 break
             depth, name, full, is_dir = rows[idx]
             sel = idx == self.tree_cur and self.focus == "tree"
-            bg = BG_SEL if sel else None
+            bg = T.BG_SEL if sel else None
             ind = "  " * depth
             if is_dir:
                 icon = ("" if full in self.expanded else "") if self.nerd else ("▾" if full in self.expanded else "▸")
@@ -1158,7 +1375,7 @@ class App(Pages):
             s = b.symbols[idx]
             sel = self.focus == "outline" and idx == oc
             here = idx == cur
-            bg = BG_SEL if sel else None
+            bg = T.BG_SEL if sel else None
             icon = {"class": "◆", "struct": "◆", "interface": "◇", "trait": "◇", "enum": "▣", "module": "▤"}.get(s.kind, "ƒ" if "func" in s.kind or s.kind == "method" else "·")
             ind = "  " if s.parent else ""
             st = "fn" if icon == "ƒ" else "type"
@@ -1185,8 +1402,8 @@ class App(Pages):
             if idx >= len(rows):
                 break
             sel = idx == cur and rows[idx][2]
-            cv.fill(y + i, x, lw, S("base", bg=BG_SEL) if sel else "base")
-            cv.segs(y + i, x, lw, [(" ", "base")] + rows[idx][1], bg=BG_SEL if sel else None)
+            cv.fill(y + i, x, lw, S("base", bg=T.BG_SEL) if sel else "base")
+            cv.segs(y + i, x, lw, [(" ", "base")] + rows[idx][1], bg=T.BG_SEL if sel else None)
             if rows[idx][2]:
                 self.hits.append((y + i, y + i + 1, x, x + lw, "page_row", idx))
         if len(rows) > h:
@@ -1255,6 +1472,9 @@ class App(Pages):
         nw = len(str(len(b.lines))) + 1 if self.show_nu else 0
         gut = 2 + nw
         segs = b.segs()
+        bdiags: Dict[int, List] = {}
+        for dx in self.diags()[1].get(b.path, []):
+            bdiags.setdefault(dx.line, []).append(dx)
         sticky = None
         if b.top > 0:
             cands = [s for s in b.symbols if s.line - 1 < b.top < (s.end or s.line)]
@@ -1266,28 +1486,38 @@ class App(Pages):
                 cv.put(text_y + i, x, "~", "comment")
                 continue
             cur = ln == b.line and self.focus == "main"
-            bg = BG_HL if ln == b.line else None
+            bg = T.BG_HL if ln == b.line else None
             ry = text_y + i
             if bg:
                 cv.fill(ry, x, w, S("base", bg=bg))
             sign = b.signs.get(ln + 1)
             if sign:
                 cv.put(ry, x, "▎" if sign != "del" else "▁", {"add": "sign_add", "mod": "sign_mod", "del": "sign_del"}[sign])
+            dlist = bdiags.get(ln + 1)
+            if dlist:
+                top_d = min(dlist, key=lambda q: dg.SEV_ORDER[q.sev])
+                cv.put(ry, x + 1, dg.SEV_ICON[top_d.sev], S(DIAG_STYLE[top_d.sev], bg=bg) if bg else DIAG_STYLE[top_d.sev])
             if self.show_nu:
                 cv.put(ry, x + 2, f"{ln + 1:>{nw - 1}} ", S("lnr_cur" if ln == b.line else "lnr", bg=bg))
             cv.segs(ry, x + gut, w - gut - 1, segs[ln], bg=bg)
+            if dlist:                                            # virtual text (like LSP inline diagnostics)
+                vx = x + gut + cells(b.lines[ln]) + 2
+                room = x + w - 2 - vx
+                if room > 12:
+                    cv.put(ry, vx, ("■ " + top_d.msg)[:room], S(DIAG_STYLE[top_d.sev], bg=bg, italic=True) if bg else S(DIAG_STYLE[top_d.sev], italic=True))
             lead = len(b.lines[ln]) - len(b.lines[ln].lstrip(" "))
             for gcol in range(4, lead, 4):                       # indent guides (indent-blankline)
                 if gcol - 4 < w - gut - 1:
                     cv.put(ry, x + gut + gcol - 4, "│", S("border", bg=bg) if bg else "border")
             for s0, e0 in b.matches_in(ln):
-                if s0 < w - gut - 1:
-                    cv.put(ry, x + gut + s0, b.lines[ln][s0:e0][: w - gut - 1 - s0], "search_hit")
+                off = cells(b.lines[ln][:s0])
+                if off < w - gut - 1:
+                    cv.put(ry, x + gut + off, clip_cells(b.lines[ln][s0:e0], w - gut - 1 - off), "search_hit")
             self.hits.append((ry, ry + 1, x, x + w, "buf_line", (ln, x + gut)))
             if ln == b.line:
-                cx = x + gut + min(b.col, max(0, w - gut - 2))
+                cx = x + gut + min(cells(b.lines[ln][:b.col]), max(0, w - gut - 2))
                 ch = b.lines[ln][b.col] if b.col < len(b.lines[ln]) else " "
-                cv.put(ry, cx, ch, S("base", fg=235, bg=C["blue"], bold=True) if cur else S("base", bg=BG_SEL))
+                cv.put(ry, cx, ch, S("base", fg=C["pill"], bg=C["blue"], bold=True) if cur else S("base", bg=T.BG_SEL))
                 self._cursor_xy = (ry, cx)
         if sticky:
             cv.fill(text_y, x, w, "sticky")
@@ -1309,13 +1539,13 @@ class App(Pages):
             y0, x0 = max(1, (cv.h - h) // 2), max(1, (cv.w - w) // 2)
         cv.box(y0, x0, h, w, title=title)
         for i, ln in enumerate(lines[: h - 2]):
-            cv.segs(y0 + 1 + i, x0 + 2, w - 4, [(t, self.fstyle(s)) for t, s in ln], bg=BG_FLOAT)
+            cv.segs(y0 + 1 + i, x0 + 2, w - 4, [(t, self.fstyle(s)) for t, s in ln], bg=T.BG_FLOAT)
 
     @staticmethod
     def fstyle(s):
-        return s if not isinstance(s, str) else {"base": "float", "dim": "fdim", "title": S("title", bg=BG_FLOAT), "sec": S("sec", bg=BG_FLOAT),
-                                                  "acc": S("acc", bg=BG_FLOAT), "ok": S("ok", bg=BG_FLOAT), "bad": S("bad", bg=BG_FLOAT),
-                                                  "warn": S("warn", bg=BG_FLOAT), "border": "fdim"}.get(s, s)
+        return s if not isinstance(s, str) else {"base": "float", "dim": "fdim", "title": S("title", bg=T.BG_FLOAT), "sec": S("sec", bg=T.BG_FLOAT),
+                                                  "acc": S("acc", bg=T.BG_FLOAT), "ok": S("ok", bg=T.BG_FLOAT), "bad": S("bad", bg=T.BG_FLOAT),
+                                                  "warn": S("warn", bg=T.BG_FLOAT), "border": "fdim"}.get(s, s)
 
     # ── telescope ──
     def draw_picker(self, cv: Canvas) -> None:
@@ -1344,7 +1574,7 @@ class App(Pages):
                 break
             sc, it, pos = pk.results[idx]
             sel = idx == pk.sel
-            bg = BG_SEL if sel else BG_FLOAT
+            bg = T.BG_SEL if sel else T.BG_FLOAT
             cv.fill(ry + 1 + i, x0 + 1, lw - 2, S("float", bg=bg))
             cv.put(ry + 1 + i, x0 + 1, "▌" if sel else " ", S("fblue", bg=bg))
             avail = lw - 5
@@ -1353,6 +1583,13 @@ class App(Pages):
             if it.kind == "cmd":
                 cv.put(ry + 1 + i, cx, fit(it.label, avail - 16), base)
                 cv.put(ry + 1 + i, x0 + lw - 2 - min(16, len(it.detail)) - 1, fit(it.detail, 16), S("fdim", bg=bg))
+            elif it.kind == "diag":
+                sev = it.payload or "info"
+                col = {"error": C["red"], "warn": C["orange"], "info": C["blue"], "hint": C["dim"]}[sev]
+                cv.put(ry + 1 + i, cx, dg.SEV_ICON[sev], S("fgreen", fg=col, bg=bg, bold=True))
+                head = fit(f"{it.path}:{it.line}", 30)
+                cv.put(ry + 1 + i, cx + 2, head, S("fgreen", bg=bg))
+                cv.put(ry + 1 + i, cx + 3 + len(head), fit(it.detail, max(0, avail - len(head) - 3)), S("fdim", bg=bg))
             elif it.kind == "grep":
                 head = fit(f"{it.path}:{it.line}", 34)
                 cv.put(ry + 1 + i, cx, head, S("fgreen", bg=bg))
@@ -1385,7 +1622,7 @@ class App(Pages):
         cv.box(y0, px, h, pw, title="Preview" + (f" · {cur.path}" if cur and cur.path else ""))
         if cur:
             for i, (ln, hl) in enumerate(self.preview(cur, pw - 4, h - 2)[: h - 2]):
-                bg = BG_HL if hl else BG_FLOAT
+                bg = T.BG_HL if hl else T.BG_FLOAT
                 if hl:
                     cv.fill(y0 + 1 + i, px + 1, pw - 2, S("float", bg=bg))
                 cv.segs(y0 + 1 + i, px + 2, pw - 4, [(t, s) for t, s in ln], bg=bg)

@@ -1,6 +1,7 @@
 """Drawing surface abstraction: real curses, or a plain grid for tests / headless rendering."""
 from __future__ import annotations
 
+import unicodedata
 from typing import Dict, List, Tuple, Union
 
 from .theme import Style, ST, S, resolve
@@ -12,8 +13,34 @@ ROUND = dict(tl="╭", tr="╮", bl="╰", br="╯", h="─", v="│")
 SQUARE = dict(tl="┌", tr="┐", bl="└", br="┘", h="─", v="│")
 
 
+def cell_width(ch: str) -> int:
+    if ord(ch) < 0x300:
+        return 1
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def cells(text: str) -> int:
+    """Terminal columns a string occupies (CJK / fullwidth characters take two)."""
+    return len(text) if text.isascii() else sum(cell_width(c) for c in text)
+
+
+def clip_cells(text: str, n: int) -> str:
+    if text.isascii():
+        return text[:max(0, n)]
+    out, used = [], 0
+    for ch in text:
+        w = cell_width(ch)
+        if used + w > n:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
 def seg_len(line: Line) -> int:
-    return sum(len(t) for t, _ in line)
+    return sum(cells(t) for t, _ in line)
 
 
 class Canvas:
@@ -33,9 +60,9 @@ class Canvas:
         for text, style in segs:
             if cx >= x + width:
                 break
-            text = text[: x + width - cx]
+            text = clip_cells(text, x + width - cx)
             self.put(y, cx, text, S(style, bg=bg) if bg is not None else style)
-            cx += len(text)
+            cx += cells(text)
         return cx
 
     def box(self, y: int, x: int, h: int, w: int, style: Union[str, Style] = "fborder", title: str = "",
@@ -65,9 +92,14 @@ class GridCanvas(Canvas):
         if not 0 <= y < self.h:
             return
         st = resolve(style)
-        for i, ch in enumerate(text):
-            if 0 <= x + i < self.w:
-                self.cells[y][x + i] = (ch, st)
+        col = x
+        for ch in text:
+            w = cell_width(ch)
+            if 0 <= col < self.w:
+                self.cells[y][col] = (ch, st)
+                if w == 2 and col + 1 < self.w:
+                    self.cells[y][col + 1] = ("", st)            # second half of a wide glyph
+            col += max(w, 1) if w else 0
 
     def text(self) -> str:
         return "\n".join("".join(c for c, _ in row).rstrip() for row in self.cells)
@@ -85,6 +117,9 @@ class PairCache:
     def __init__(self, rich: bool):
         self.rich = rich
         self.pairs: Dict[Tuple[int, int], int] = {}
+
+    def reset(self) -> None:
+        self.pairs.clear()
 
     def attr(self, st: Style) -> int:
         import curses

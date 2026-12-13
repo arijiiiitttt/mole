@@ -71,7 +71,7 @@ class Buffer:
         """(word under cursor, receiver before it: 'self', 'obj', or '' for a bare name)."""
         text = self.lines[self.line]
         for m in WORD.finditer(text):
-            if m.start() <= self.col < m.end() or (self.col < m.start() and not text[:m.start()].strip() is None):
+            if m.start() <= self.col < m.end() or self.col < m.start():
                 pre = text[:m.start()]
                 r = re.search(r"([A-Za-z_]\w*)\s*(?:\.|->|::)\s*$", pre)
                 return m.group(), (r.group(1) if r else "")

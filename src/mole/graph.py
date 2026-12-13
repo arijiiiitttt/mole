@@ -11,7 +11,7 @@ import os
 import posixpath
 import re
 from collections import defaultdict, deque
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from .analyzer import fam
 from .config import ProjectConfig
@@ -21,6 +21,8 @@ from .scanner import LANGS
 JS_EXTS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".json"]
 HDR = (".h", ".hpp", ".hh", ".hxx", ".cuh")
 IMPL = (".c", ".cc", ".cpp", ".cxx", ".cu", ".m", ".mm")
+ASSET_EXTS = (".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".ttf",
+              ".md", ".mdx", ".html", ".txt", ".yml", ".yaml", ".graphql", ".gql", ".wasm", ".ico", ".mp3", ".mp4", ".csv")
 STRONG = {"python", "javascript", "typescript", "vue", "svelte", "c", "cpp", "objc", "cuda", "go", "rust",
           "java", "kotlin", "zig"}
 STOP = set("""main init test tests setup run start stop self this that with from none true false null data name
@@ -81,6 +83,10 @@ class Resolver:
                 self.pymods.setdefault(k, f.path)
 
     def _py(self, f: SourceFile, name: str) -> Optional[str]:
+        return self._py2(f, name)[0]
+
+    def _py2(self, f: SourceFile, name: str) -> Tuple[Optional[str], int]:
+        """(file, number of trailing segments that did NOT match a module). left >= 2 means a missing submodule."""
         if name.startswith("."):
             level = len(name) - len(name.lstrip("."))
             rest = name[level:]
@@ -90,12 +96,13 @@ class Resolver:
             parts = base + (rest.split(".") if rest else [])
         else:
             parts = name.split(".")
+        total, left = len(parts), 0
         while parts:
             hit = self.pymods.get(".".join(parts))
             if hit:
-                return hit
+                return hit, total - len(parts)
             parts = parts[:-1]
-        return None
+        return None, total
 
     # ── js / ts ──
     def _js_try(self, base: str) -> Optional[str]:
@@ -262,22 +269,30 @@ class Resolver:
                 f.deps[t] = f.deps.get(t, 0) + 1
 
         lang = fam(f.lang)
+        type_targets, runtime_targets = set(), set()
         for spec in f.imports:
             hit: Optional[str] = None
             if lang == "python":
-                hit = self._py(f, spec)
+                hit, left = self._py2(f, spec)
                 if not hit:
                     f.external.add(spec.lstrip(".").split(".")[0])
+                    if spec.startswith(".") and spec.strip("."):
+                        f.unresolved.append(spec)
+                elif left >= 2:                              # the package exists but the submodule named in the import does not
+                    f.unresolved.append(spec)
             elif lang in ("javascript", "typescript"):
                 hit = self._js(f, spec)
                 if not hit and not spec.startswith("."):
                     f.external.add("/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0])
+                elif not hit and not spec.lower().endswith(ASSET_EXTS):
+                    f.unresolved.append(spec)
             elif lang in ("c", "cpp"):
                 hit = self._c(f, spec)
             elif lang == "go":
                 targets = self._go(spec)
                 for t in targets:
                     add(t)
+                    runtime_targets.add(t)
                 if not targets:
                     f.external.add(spec)
                 continue
@@ -296,6 +311,9 @@ class Resolver:
                 if not hit:
                     f.external.add(re.split(r"[./:\\]", spec.strip("'\"@"))[0] or spec)
             add(hit)
+            if hit:
+                (type_targets if spec in f.typeonly else runtime_targets).add(hit)
+        f.type_deps = type_targets - runtime_targets
         for s in f.system:
             f.external.add(s)
         if lang in ("c", "cpp") and f.path.endswith(IMPL):      # x.c and x.h belong together
@@ -348,10 +366,12 @@ class Graph:
     def __init__(self, files: Iterable[SourceFile]):
         files = list(files)
         self.out: Dict[str, Dict[str, int]] = {}
+        self.out_rt: Dict[str, Dict[str, int]] = {}          # runtime edges only (type-only imports removed)
         self.inn: Dict[str, Dict[str, int]] = defaultdict(dict)
         self.und: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
         for f in files:
             self.out[f.path] = dict(f.deps)
+            self.out_rt[f.path] = {t: w for t, w in f.deps.items() if t not in f.type_deps}
             for t, w in f.deps.items():
                 self.inn[t][f.path] = w
                 self.und[f.path][t] += w

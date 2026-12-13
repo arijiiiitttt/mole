@@ -63,7 +63,24 @@ cd your-project
 mole tui          # the LazyVim-style UI
 ```
 
-Needs Python 3.9+. The installer tells you exactly what to install if something is missing. Remove it with `./install.sh --uninstall` (macOS/Linux) or by deleting `%LOCALAPPDATA%\mole` (Windows).
+Needs Python 3.9+. The installer tells you exactly what to install if something is missing. When it finishes it **checks in a brand-new login shell that `mole` really resolves**, and tells you precisely what to do if not.
+
+> **macOS first-run note:** if Finder says the file "cannot be opened because Apple cannot check it", right-click → **Open** → **Open** (once), or just run `sh install.sh` in Terminal. **Windows:** if SmartScreen warns, choose *More info → Run anyway*. Remove it with `./install.sh --uninstall` (macOS/Linux) or by deleting `%LOCALAPPDATA%\mole` (Windows).
+
+### `mole: command not found`?
+
+Run the tool by its full path and let it diagnose itself:
+
+```bash
+~/.local/bin/mole doctor          # Windows: %LOCALAPPDATA%\mole\bin\mole.cmd doctor
+```
+
+`mole doctor` checks Python, `curses`, whether `mole` is on your PATH (and which copy wins), UTF-8 and colour support, terminal size, optional tools, and prints the exact fix for anything wrong. The usual causes:
+
+- **You haven't opened a new terminal yet.** PATH changes only apply to new windows. (Or run `export PATH="$HOME/.local/bin:$PATH"` in the current one.)
+- **A different shell than the installer assumed.** The installer edits the config of your login shell (`~/.zshrc` for zsh, `~/.bashrc`/`~/.profile` for bash, `conf.d/mole.fish` for fish), and prefers a directory that is *already* on your PATH. If you use another shell, add `~/.local/bin` to its PATH.
+- **Python was upgraded or moved** (e.g. `brew upgrade python`): run the installer again to rebuild its private environment.
+- **The UI looks garbled**: the terminal must be UTF-8 (`export LANG=en_US.UTF-8`) and ideally 256-colour (`TERM=xterm-256color`). `mole doctor` tells you which.
 
 **No install at all?** `python3 scripts/build_pyz.py` builds **`dist/mole.pyz`**, the entire tool as a single ~100 KB file: copy it anywhere and run `python3 mole.pyz tui`.
 
@@ -114,8 +131,13 @@ mole · /home/me/express
 | `mole show PART` | Part card as Markdown (id like `p03` or part of its name) |
 | `mole pack PART [--budget N] [-o FILE]` | Context pack for one part (see below) |
 | `mole focus FILE[:SYMBOL\|:L10-80]` | Context for one file, **or one symbol / line range of a huge file**, plus signatures of the definitions it references |
+| `mole doctor` | Diagnose install / PATH / terminal problems and print the fix |
 | `mole tui` | **LazyVim-style terminal UI**: dashboard, which-key, fuzzy finder, explorer, outline, hover/definition, live changes |
 | `mole watch` | **Watch the repo**: on every change refresh the map and print what changed (`--write` also rewrites `.mole/`) |
+| `mole diagnostics` | **Structural diagnostics**: runtime dependency cycles, broken imports, very long / complex functions, dead code, TODO/FIXME, untested files (`--source`, `--min-severity`) |
+| `mole todo` | TODO / FIXME / HACK / XXX / BUG / NOTE comments |
+| `mole gaps` | Important files that **no test reaches**, ranked by importance × churn |
+| `mole calls SYMBOL` | **Call hierarchy**: who calls it, what it calls (receiver-aware, `--depth`, `--up`, `--down`) |
 | `mole impact TARGET` | **Blast radius** of a file or symbol: transitive dependents by hop, parts affected, tests to run, risk |
 | `mole review [REF]` | Changed files (git) → parts → blast radius → tests → risk and reasons |
 | `mole arch` | Architecture layers + dependency cycles (with the easiest edge to cut) |
@@ -287,6 +309,39 @@ Press **`<space>`** and the which-key popup shows what's available. Nothing to m
 ![Cmdline](docs/screenshots/08-cmdline.png)
 ![Command palette](docs/screenshots/15-command-palette.png)
 
+### Diagnostics (Trouble-style)
+
+mole turns its own analysis into editor-style diagnostics (computed in a background thread, so the UI never waits):
+
+| Source | Severity | What it flags |
+|---|---|---|
+| `cycle` | warn | the file sits in a **runtime** dependency cycle (imports under `TYPE_CHECKING`, TypeScript `import type`, and function-level/lazy imports are *excluded*: they don't run at import time) |
+| `import` | warn | an import points at a module that doesn't exist in the project (e.g. `from .missing import x`), reported on the import line |
+| `long` / `complexity` | warn / info | functions ≥ 80 lines (warn ≥ 120), or with ≥ 25 branches |
+| `dead` | hint | definitions nothing else mentions (candidates; dynamic use is invisible) |
+| `todo` | info / warn | `TODO` (info), `FIXME` `BUG` `HACK` `XXX` (warn), `NOTE` (hint) |
+| `untested` | info | an important file no test reaches within 3 hops |
+
+In a buffer you get a severity letter in the gutter, **inline virtual text**, counts in the statusline (`W9 I2`), `]d` / `[d` to jump, `<space>cl` for the line's details, and the project-wide lists `<space>xx` (all), `<space>xX` (this file), `<space>xt` (todos), `<space>xc` (cycles), `<space>xd` (dead code), `<space>xg` (test gaps). On the CLI: `mole diagnostics`, `mole todo`, `mole gaps`.
+
+![Diagnostics list](docs/screenshots/17-diagnostics-picker.png)
+![Diagnostics in the buffer](docs/screenshots/18-diagnostics-buffer.png)
+
+### Call hierarchy
+
+`<space>cc` on any function or class lists its **callers (←)** and **callees (→)**; Enter jumps there. It is receiver-aware: `self.step()` resolves to the method, a bare `step()` to the function, and `obj.step()` to a method, so same-named definitions don't get mixed up. CLI: `mole calls make_response --depth 2`.
+
+![Call hierarchy](docs/screenshots/19-call-hierarchy.png)
+
+### Colorschemes, sessions, config
+
+`<space>uC` (or `:colorscheme name`) opens a picker that **previews each theme live across the whole UI**; Enter keeps it, Esc reverts. Built in: `tokyonight` (default), `tokyonight-storm`, `tokyonight-day` (light), `catppuccin`, `gruvbox`, `nord`, `dracula`, `rose-pine`. The choice is saved to `~/.config/mole/config.json`; `mole tui --theme nord` overrides it for one run.
+
+![Colorscheme picker](docs/screenshots/20-colorscheme-picker.png)
+![Light theme](docs/screenshots/22-theme-light.png)
+
+Open buffers, cursor positions, explorer state and the last page are **restored next time you open the same project** (stored in `~/.cache/mole`, never in the project). `--no-session` disables it. Wide (CJK) characters are measured in terminal cells so columns, cursor and search highlights stay aligned. Git hunks: `]c` / `[c` jump between changed regions (the gutter shows added/changed/deleted lines).
+
 ### Keys
 
 | Key | Action |
@@ -299,6 +354,9 @@ Press **`<space>`** and the which-key popup shows what's available. Nothing to m
 | `gd` · `gr` · `K` · `Ctrl-o` | definition · references · hover · jump back |
 | `<space>cd` `cr` `ci` `cp` `ck` | same, plus impact and context pack |
 | `H` `L` · `<space>bd` `bo` `bb` | previous/next buffer · close · close others · switch |
+| `]d` `[d` · `]c` `[c` | next/previous diagnostic · next/previous git hunk |
+| `<space>xx` `xX` `xt` `xc` `xd` `xg` · `<space>cl` | diagnostics: project · file · todos · cycles · dead code · test gaps · this line |
+| `<space>cc` · `<space>uC` | call hierarchy · colorscheme |
 | `<space>gp` `gh` `ga` `gc` `gd` | Parts · Hotspots · Architecture · Changes · Dashboard |
 | `<space>uw` `ur` `un` `ul` | toggle watching · refresh now · dismiss notifications · line numbers |
 | `Tab` | move focus between explorer / editor / outline |
@@ -383,6 +441,7 @@ How:
 
 All of this is deterministic, local, and explainable:
 
+- **Runtime-aware cycles**: type-only (`TYPE_CHECKING`, `import type`) and function-level imports are tracked separately, so a "cycle" is one that can actually bite at import time.
 - **PageRank** over the dependency graph decides which files are central: reading order inside a part, "hub" roles, and the fallback entry points when none are detected.
 - **Cross-reference edges** recover structure that imports can't express (see above).
 - **Keywords per part** via TF-IDF over path, symbol and doc terms (camelCase/snake_case aware), shown in `map`, cards and the index.

@@ -34,6 +34,9 @@ class SourceFile:
     deps: Dict[str, int] = field(default_factory=dict)   # resolved project-internal imports
     external: Set[str] = field(default_factory=set)      # stdlib / third-party names
     refs: Dict[str, int] = field(default_factory=dict)   # weak edges: uses names defined in other files
+    typeonly: Set[str] = field(default_factory=set)      # import specs that never run at import time (TYPE_CHECKING / function-level / `import type`)
+    type_deps: Set[str] = field(default_factory=set)     # resolved files reached ONLY through deferred imports
+    unresolved: List[str] = field(default_factory=list)  # relative imports that point at nothing in the project
     rank: float = 0.0  # PageRank importance
     terms: Dict[str, float] = field(default_factory=dict)  # weighted keywords (for search / naming)
 

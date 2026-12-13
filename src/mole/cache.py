@@ -37,13 +37,14 @@ class Cache:
             self.misses += 1
             return False
         f.doc, f.imports, f.system, f.entry = e["doc"], e["imports"], set(e["system"]), e["entry"]
+        f.typeonly = set(e.get("typeonly", []))
         f.symbols = [Symbol(*row) for row in e["symbols"]]
         self.hits += 1
         return True
 
     def put(self, f: SourceFile) -> None:
         self.data[f.path] = {
-            "sha": f.sha, "doc": f.doc, "imports": f.imports, "system": sorted(f.system), "entry": f.entry,
+            "sha": f.sha, "doc": f.doc, "imports": f.imports, "system": sorted(f.system), "entry": f.entry, "typeonly": sorted(f.typeonly),
             "symbols": [[s.name, s.kind, s.line, s.sig, s.doc, s.parent, s.end] for s in f.symbols],
         }
 

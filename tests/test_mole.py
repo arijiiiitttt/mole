@@ -589,3 +589,192 @@ def test_tui_cmdline_popup_notifications_and_live_update(tmp_path):
 def test_tui_small_terminal(tmp_path):
     app = tui_app(tmp_path)
     assert "enlarge the terminal" in screen(app, h=8, w=40)
+
+
+# ───────────── doctor / installer ─────────────
+
+def test_doctor_reports_environment(capsys):
+    try:
+        main(["doctor", "--no-color"])
+    except SystemExit as e:
+        assert e.code in (0, 1)
+    out = capsys.readouterr().out
+    assert "mole doctor" in out and "Python" in out and "curses" in out and "terminal encoding" in out
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("MOLE_TEST_INSTALL"), reason="opt-in: needs network (pip) — set MOLE_TEST_INSTALL=1")
+def test_installer_handles_zsh_without_rc_and_uninstalls(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    env = {"HOME": str(tmp_path), "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin"}
+    r = subprocess.run(["sh", str(root / "install.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "mole >>>" in (tmp_path / ".zshrc").read_text()                 # zsh got its own rc file
+    assert subprocess.run([str(tmp_path / ".local/bin/mole"), "--version"], capture_output=True, text=True).returncode == 0
+    subprocess.run(["sh", str(root / "install.sh"), "--uninstall"], env=env, check=True, capture_output=True)
+    assert not (tmp_path / ".local/bin/mole").exists() and "mole >>>" not in (tmp_path / ".zshrc").read_text()
+
+
+# ───────────── diagnostics / call hierarchy / themes / sessions / wide chars ─────────────
+
+def diag_project(tmp_path):
+    long_body = "".join(f"    x{i} = {i}\n" for i in range(130))
+    write(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "from pkg import b\n\ndef fa():\n    return b.fb()\n",
+        "pkg/b.py": "from pkg import a\n\ndef fb():\n    return 1\n",                                   # real runtime cycle a ⇄ b
+        "pkg/c.py": "from pkg import d\n\ndef fc():\n    return d.fd()\n",
+        "pkg/d.py": "import typing as t\nif t.TYPE_CHECKING:\n    from pkg import c\n\ndef fd():\n    return 1\n",   # type-only: NOT a cycle
+        "pkg/e.py": "from pkg import f\n\ndef fe():\n    return f.ff()\n",
+        "pkg/f.py": "def ff():\n    from pkg import e\n    return 1\n",                              # function-level (lazy): NOT a cycle
+        "pkg/g.py": "from .missing import thing\n\ndef fg():\n    return thing\n",                       # broken relative import
+        "pkg/big.py": "def very_long_function():\n" + long_body + "    return 0\n\n# TODO: split this up\n# FIXME(bob): wrong\n",
+        "pkg/dead.py": "def never_called_anywhere_function():\n    return 42\n",
+        "tests/test_a.py": "from pkg import a\n\ndef test_a():\n    assert a.fa() == 1\n",
+    })
+    return build_project(str(tmp_path), use_cache=False)
+
+
+def test_runtime_aware_cycles(tmp_path):
+    from mole import analysis as an
+    proj = diag_project(tmp_path)
+    assert an.file_cycles(proj) == [["pkg/a.py", "pkg/b.py"]]                  # d⇄c (TYPE_CHECKING) and e⇄f (lazy) are excluded
+    assert "pkg/c.py" in proj.files["pkg/d.py"].type_deps and "pkg/e.py" in proj.files["pkg/f.py"].type_deps
+
+
+def test_diagnostics_sources(tmp_path):
+    from mole import diagnostics as dg
+    d = dg.compute(diag_project(tmp_path))
+    by = {(x.source, x.path) for x in d}
+    assert ("cycle", "pkg/a.py") in by and ("cycle", "pkg/b.py") in by and ("cycle", "pkg/c.py") not in by
+    assert ("import", "pkg/g.py") in by
+    assert any(x.source == "long" and x.sev == "warn" and "very_long_function" in x.msg for x in d)
+    assert any(x.source == "dead" and "never_called_anywhere_function" in x.msg for x in d)
+    todos = [x for x in d if x.source == "todo"]
+    assert {x.msg.split(":")[0] for x in todos} == {"TODO", "FIXME"} and any(x.sev == "warn" for x in todos)
+    cnt = dg.counts(d)
+    assert cnt["warn"] >= 4 and dg.by_path(d)["pkg/big.py"][0].line >= 1
+
+
+def test_call_hierarchy_is_receiver_aware(tmp_path):
+    from mole import analysis as an
+    write(tmp_path, {
+        "m.py": "class Svc:\n    def run(self):\n        return self.step()\n\n    def step(self):\n        return helper()\n\n"
+                "def helper():\n    return 1\n\ndef step():\n    return 2\n\ndef main():\n    return Svc().run() + step()\n",
+    })
+    proj = build_project(str(tmp_path), use_cache=False)
+    (path, step_method), = [d for d in an.find_symbol(proj, "step") if d[1].parent]
+    (_, step_fn), = [d for d in an.find_symbol(proj, "step") if not d[1].parent]
+    assert [e.name for _, e, _ in an.callers(proj, "step", step_method, path)] == ["run"]      # self.step() → the method only
+    assert [e.name for _, e, _ in an.callers(proj, "step", step_fn, path)] == ["main"]         # bare step() → the function only
+    assert [s.name for _, s in an.callees(proj, path, step_method)] == ["helper"]
+
+
+def test_cli_diagnostics_todo_gaps_calls(tmp_path, capsys):
+    diag_project(tmp_path)
+    for argv in (["diagnostics", "--no-color", "--min-severity", "warn"], ["todo", "--no-color"], ["gaps", "--no-color"],
+                 ["calls", "fa", "--no-color"]):
+        main(argv + ["-C", str(tmp_path), "--no-cache"])
+    out = capsys.readouterr().out
+    assert "runtime dependency cycle" in out and "FIXME" in out and "fb" in out
+
+
+def test_tui_diagnostics_ui(tmp_path):
+    from mole.tui import GridCanvas
+    app = tui_app_for(tmp_path)
+    app.diags_now()
+    app.open_buffer("pkg/big.py", 1)
+    out = screen(app)
+    assert "W" in out and "very_long_function" in out or "long function" in out      # inline virtual text + statusline counts
+    keys(app, "]d")
+    assert app.cb.line + 1 in {x.line for x in app.diags()[1]["pkg/big.py"]}
+    keys(app, " xx")
+    assert app.picker.kind == "diag" and "Diagnostics" in screen(app) and "pkg/b.py" in screen(app)
+    app.handle(27)
+    keys(app, " xt")
+    assert "TODO" in screen(app) and "FIXME" in screen(app)
+    app.handle(27)
+    app.cb.goto(0)
+    keys(app, " cl")
+    assert "Line 1" in screen(app)
+
+
+def tui_app_for(tmp_path):
+    from mole.tui import App
+    return App(diag_project(tmp_path))
+
+
+def test_tui_call_hierarchy_and_hunks(tmp_path):
+    from mole.tui import App
+    write(tmp_path, {"m.py": "def helper():\n    return 1\n\ndef main():\n    return helper()\n\ndef other():\n    return helper()\n"})
+    app = App(build_project(str(tmp_path), use_cache=False))
+    b = app.open_buffer("m.py", 1)
+    b.goto(0, 5)                                                                      # on `helper` in its def
+    keys(app, " cc")
+    assert app.picker.title.startswith("Call hierarchy · helper")
+    labels = [r[1].label for r in app.picker.results]
+    assert any(l.startswith("← main") for l in labels) and any(l.startswith("← other") for l in labels)
+    app.handle(27)
+    b.signs = {2: "mod", 3: "add", 7: "add"}                                          # fake gitsigns
+    b.goto(0)
+    keys(app, "]c")
+    assert b.line == 1
+    keys(app, "]c")
+    assert b.line == 6
+    keys(app, "[c")
+    assert b.line == 1
+
+
+def test_tui_themes_live_preview_revert_and_persist(tmp_path):
+    from mole import userconfig
+    from mole.tui import theme as T
+    app = tui_app(tmp_path)
+    keys(app, " uC")
+    assert app.picker.kind == "themes" and "Colours preview" in screen(app)
+    app.handle(__import__("curses").KEY_DOWN)
+    assert T.CURRENT != "tokyonight"                                                   # live preview
+    app.handle(27)
+    assert T.CURRENT == "tokyonight"                                                   # Esc reverts
+    keys(app, ":colorscheme gruvbox\n".replace("\n", ""))
+    app.handle(10)
+    assert T.CURRENT == "gruvbox" and userconfig.load()["theme"] == "gruvbox"          # persisted
+    keys(app, ":colorscheme nope")
+    app.handle(10)
+    assert "Unknown colorscheme" in screen(app)
+    assert T.to256("#1a1b26") == 234 and T.apply("tokyonight-day") and T.IS_LIGHT
+
+
+def test_tui_session_restore(tmp_path):
+    from mole.tui import App
+    app = tui_app(tmp_path)
+    app.open_buffer("core/db.py", 5)
+    app.open_buffer("api/views.py", 4)
+    app.tree_open = True
+    app.save_session()
+    app2 = App(app.proj)
+    assert app2.restore_session() == 2
+    assert [b.path for b in app2.bufs] == ["core/db.py", "api/views.py"] and app2.tab == 2 and app2.tree_open
+    assert app2.bufs[0].line == 4
+
+
+def test_tui_wide_characters_keep_alignment(tmp_path):
+    from mole.tui import App, GridCanvas
+    write(tmp_path, {"cjk.py": 'x = "日本語"  # after\n'})
+    app = App(build_project(str(tmp_path), use_cache=False))
+    b = app.open_buffer("cjk.py", 1)
+    b.goto(0, 0)
+    keys(app, "$")                                                                     # cursor on the last character
+    cv = GridCanvas(34, 120)
+    app.draw(cv)
+    row = next(y for y in range(34) if "after" in cv.row(y))
+    cols = {ch: i for i, (ch, _) in enumerate(cv.cells[row]) if ch in ("x", "#")}
+    assert cols["#"] - cols["x"] == len('x = "') + 6 + len('"  ')                      # 3 CJK chars occupy 6 terminal cells
+    from mole.tui.canvas import cells
+    assert cells("日本語") == 6 and cells("abc") == 3
+
+
+def test_python_package_named_build_is_source(tmp_path):
+    write(tmp_path, {"app/__init__.py": "", "app/build/__init__.py": "", "app/build/tracker.py": "def t():\n    pass\n",
+                     "app/main.py": "from app.build.tracker import t\n", "build/out.py": "x = 1\n", "dist/bundle.js": "var a = 1;\n"})
+    proj = build_project(str(tmp_path), use_cache=False)
+    assert "app/build/tracker.py" in proj.files and "app/build/tracker.py" in proj.files["app/main.py"].deps
+    assert "build/out.py" not in proj.files and "dist/bundle.js" not in proj.files          # real build output is still skipped

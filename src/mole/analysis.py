@@ -18,7 +18,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 from . import tools
 from .core import Project
 
-_IDENT = re.compile(r"[A-Za-z_]\w{2,}")
+_IDENT = re.compile(r"[A-Za-z_]\w+")
 TEST_RX = re.compile(r"(^|/)(tests?|spec|specs|__tests__|e2e|integration)(/|$)|(^|/)test_[^/]*$|[._-](test|spec)\.[a-z]+$|_test\.(go|py|rs|cc|cpp|c)$", re.I)
 BRANCH_RX = re.compile(r"\b(?:if|elif|else if|for|while|case|catch|except|switch|when|match)\b|&&|\|\||\?\s")
 
@@ -84,13 +84,13 @@ def sccs(nodes: Iterable[str], adj: Dict[str, Iterable[str]]) -> List[List[str]]
 
 
 def file_cycles(proj: Project) -> List[List[str]]:
-    comps = [c for c in sccs(proj.files, {p: list(o) for p, o in proj.graph.out.items()}) if len(c) > 1]
+    comps = [c for c in sccs(proj.files, {p: list(o) for p, o in proj.graph.out_rt.items()}) if len(c) > 1]
     return sorted(comps, key=lambda c: (-len(c), c[0]))
 
 
 def weakest_link(proj: Project, comp: List[str]) -> Optional[Tuple[str, str, int]]:
     inside = set(comp)
-    edges = [(a, b, w) for a in comp for b, w in proj.graph.out.get(a, {}).items() if b in inside]
+    edges = [(a, b, w) for a in comp for b, w in proj.graph.out_rt.get(a, {}).items() if b in inside]
     return min(edges, key=lambda e: (e[2], proj.files[e[1]].rank, e[0], e[1])) if edges else None
 
 
@@ -285,3 +285,99 @@ def review(proj: Project, ref: str = "HEAD") -> Dict:
         reasons.append("changes a file inside a dependency cycle")
     risk = "HIGH" if len(reasons) >= 3 else "MEDIUM" if len(reasons) >= 1 else "LOW"
     return dict(changed=changed, parts=parts, reach=blast, tests=tests, risk=risk, reasons=reasons)
+
+
+# ───────────── call hierarchy ─────────────
+
+def _def_index(proj: Project) -> Dict[str, List[Tuple[str, "object"]]]:
+    idx = getattr(proj, "_defidx", None)
+    if idx is None:
+        idx = defaultdict(list)
+        for p, f in proj.files.items():
+            for s in f.symbols:
+                if s.kind in ("function", "method", "class", "struct", "macro"):
+                    idx[s.name].append((p, s))
+        proj._defidx = idx  # type: ignore[attr-defined]
+    return idx
+
+
+def symbol_at(proj: Project, path: str, line: int):
+    """Innermost function/method (else class) containing `line`."""
+    best = None
+    for s in proj.files[path].symbols:
+        if s.line <= line <= (s.end or s.line):
+            if best is None or (s.kind in ("function", "method")) >= (best.kind in ("function", "method")) and s.line >= best.line:
+                best = s
+    return best
+
+
+def find_symbol(proj: Project, name: str, path: str = ""):
+    defs = [(p, s) for p, s in _def_index(proj).get(name, []) if not path or p == path]
+    defs.sort(key=lambda d: (bool(d[1].parent) and d[1].kind != "method", d[0], d[1].line))
+    return defs
+
+
+_CALL = re.compile(r"(?:\b([A-Za-z_]\w*)\s*(?:\.|->|::)\s*)?\b([A-Za-z_]\w*)\s*\(")
+
+
+def _receiver_ok(recv: str, sym, def_path: str) -> bool:
+    """Does a call written as `recv.name(` / `name(` plausibly target `sym` defined in `def_path`?"""
+    if sym.parent or sym.kind == "method":
+        return bool(recv)                                         # methods are called through a receiver
+    if not recv:
+        return True
+    return recv in def_path.replace(".", "/").split("/")            # module-qualified call (pkg.func)
+
+
+def callees(proj: Project, path: str, sym, limit: int = 40) -> List[Tuple[str, "object"]]:
+    """Definitions called from inside `sym` (receiver-aware; same-file and imported files preferred)."""
+    f = proj.files[path]
+    body = "\n".join(f.text.splitlines()[sym.line - 1:(sym.end or sym.line)])
+    near = set(proj.graph.out.get(path, {})) | {path}
+    idx = _def_index(proj)
+    out: List[Tuple[str, object]] = []
+    seen = set()
+    for recv, name in dict.fromkeys(_CALL.findall(body)):
+        if name == sym.name or name not in idx or len(name) < 2:
+            continue
+        cands = [c for c in idx[name] if _receiver_ok(recv, c[1], c[0])]
+        pref = [c for c in cands if c[0] in near] or (cands if len(cands) <= 2 else [])
+        if recv in ("self", "this", "cls"):
+            pref = [c for c in pref if c[0] == path] or pref
+        for p, s in pref[:2]:
+            if (p, s.line) not in seen and not (p == path and s.line == sym.line):
+                seen.add((p, s.line))
+                out.append((p, s))
+    return out[:limit]
+
+
+def callers(proj: Project, name: str, target=None, target_path: str = "", limit: int = 60) -> List[Tuple[str, "object", int]]:
+    """(path, enclosing definition, line) for every call-like use of `name` that plausibly targets `target`."""
+    defs = {(p, s.line) for p, s in _def_index(proj).get(name, [])}
+    toks = token_sets(proj)
+    out: List[Tuple[str, object, int]] = []
+    seen = set()
+    for p, f in proj.files.items():
+        if name not in toks[p]:
+            continue
+        for i, ln in enumerate(f.text.splitlines(), 1):
+            if (p, i) in defs or re.match(r"\s*(?:async\s+)?(?:def|class|function|fn|func)\b", ln):
+                continue
+            hit = False
+            for m in _CALL.finditer(ln):
+                if m.group(2) != name:
+                    continue
+                hit = target is None or _receiver_ok(m.group(1) or "", target, target_path or p)
+                if hit:
+                    break
+            if not hit:
+                continue
+            enc = symbol_at(proj, p, i)
+            key = (p, enc.line if enc else 0)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((p, enc, i))
+            if len(out) >= limit:
+                return out
+    return out
